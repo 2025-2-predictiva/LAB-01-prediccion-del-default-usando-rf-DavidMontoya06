@@ -92,3 +92,181 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+# ...existing code...
+from pathlib import Path
+import zipfile
+import pandas as pd
+import gzip
+import json
+import os
+import pickle
+from sklearn.pipeline import Pipeline
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.model_selection import GridSearchCV
+from sklearn.metrics import (
+    balanced_accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+)
+
+# Cargar los datasets (soporta .csv y .zip que contiene un CSV)
+def load_data(train_path, test_path):
+    train_path = Path(train_path)
+    test_path = Path(test_path)
+
+    def _read(path):
+        if not path.exists():
+            raise FileNotFoundError(f"No se encontró: {path}")
+        # si es zip, intentar leer directamente; si falla, extraer y leer
+        if path.suffix == ".zip":
+            try:
+                return pd.read_csv(path, compression="zip", index_col=False)
+            except Exception:
+                with zipfile.ZipFile(path, "r") as z:
+                    names = z.namelist()
+                    # buscar el primer archivo .csv dentro del zip
+                    csvs = [n for n in names if n.lower().endswith(".csv")]
+                    if not csvs:
+                        raise ValueError(f"No hay archivos CSV en {path}")
+                    with z.open(csvs[0]) as f:
+                        return pd.read_csv(f, index_col=False)
+        else:
+            return pd.read_csv(path, index_col=False)
+
+    df_train = _read(train_path)
+    df_test = _read(test_path)
+
+    print("Datos cargados correctamente")
+    return df_train, df_test
+
+# Preprocesamiento básico: renombrar target, quitar ID, limpiar y agrupar niveles de EDUCATION
+def preprocess_data(df, name):
+    df = df.rename(columns={"default payment next month": "default"})
+    if "ID" in df.columns:
+        df = df.drop(columns=["ID"])
+    df = df.dropna()
+    # Agrupar niveles de EDUCATION mayores o iguales a 4 en 'others' (valor 4)
+    if "EDUCATION" in df.columns:
+        df["EDUCATION"] = df["EDUCATION"].apply(lambda x: x if x < 4 else 4)
+    print(f"Preprocesamiento ({name}) finalizado")
+    return df
+
+# Separar características y objetivo
+def split_features_target(df, target_name):
+    X = df.drop(columns=[target_name])
+    y = df[target_name]
+    print("Separación X/y completada")
+    return X, y
+
+# Construir pipeline: one-hot para categóricas + RandomForest
+def pipeline_definition():
+    categorical_features = ["EDUCATION", "MARRIAGE", "SEX"]
+    preprocessor = ColumnTransformer(
+        transformers=[("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features)],
+        remainder="passthrough",
+    )
+    pipeline = Pipeline(
+        steps=[
+            ("preprocessor", preprocessor),
+            ("classifier", RandomForestClassifier(random_state=42)),
+        ]
+    )
+    print("Pipeline creado")
+    return pipeline
+
+# Buscar hiperparámetros con GridSearch (10 folds)
+def hyperparameter_optimization(pipeline, X_train, y_train):
+    param_grid = {
+        "classifier__n_estimators": [100],
+        "classifier__max_depth": [None],
+        "classifier__min_samples_split": [10],
+        "classifier__min_samples_leaf": [4],
+        "classifier__max_features": [None],
+    }
+    gs = GridSearchCV(
+        estimator=pipeline,
+        param_grid=param_grid,
+        cv=10,
+        scoring="balanced_accuracy",
+        verbose=1,
+        n_jobs=-1,
+    )
+    gs.fit(X_train, y_train)
+    print("GridSearch finalizado")
+    return gs
+
+# Guardar el estimador (modelo) comprimido con gzip
+def save_model(model, model_path):
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    # si se pasa GridSearchCV, guardar el mejor estimador
+    to_save = getattr(model, "best_estimator_", model)
+    with gzip.open(model_path, "wb") as f:
+        pickle.dump(to_save, f)
+    print(f"Modelo guardado en {model_path}")
+
+# Calcular métricas y matriz de confusión (usa zero_division=0 para evitar errores)
+def calculate_metrics(model, X, y, dataset_type):
+    y_pred = model.predict(X)
+    precision = precision_score(y, y_pred, zero_division=0)
+    balanced_acc = balanced_accuracy_score(y, y_pred)
+    recall = recall_score(y, y_pred, zero_division=0)
+    f1 = f1_score(y, y_pred, zero_division=0)
+    metrics = {
+        "type": "metrics",
+        "dataset": dataset_type,
+        "precision": float(precision),
+        "balanced_accuracy": float(balanced_acc),
+        "recall": float(recall),
+        "f1_score": float(f1),
+    }
+    cm = confusion_matrix(y, y_pred)
+    cm_dict = {
+        "type": "cm_matrix",
+        "dataset": dataset_type,
+        "true_0": {"predicted_0": int(cm[0, 0]), "predicted_1": int(cm[0, 1])},
+        "true_1": {"predicted_0": int(cm[1, 0]), "predicted_1": int(cm[1, 1])},
+    }
+    print(f"Métricas calculadas para {dataset_type}")
+    return metrics, cm_dict
+
+# Guardar métricas en JSON lines
+def save_metrics(metrics_list, metrics_path):
+    os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        for m in metrics_list:
+            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+    print(f"Métricas guardadas en {metrics_path}")
+
+# Flujo principal
+def main():
+    base = Path(__file__).parent.parent
+    input_dir = base / "files" / "input"
+    train_zip = input_dir / "train_data.csv.zip"
+    test_zip = input_dir / "test_data.csv.zip"
+
+    df_train, df_test = load_data(train_zip, test_zip)
+    df_train = preprocess_data(df_train, "train")
+    df_test = preprocess_data(df_test, "test")
+
+    X_train, y_train = split_features_target(df_train, "default")
+    X_test, y_test = split_features_target(df_test, "default")
+
+    pipeline = pipeline_definition()
+    gs = hyperparameter_optimization(pipeline, X_train, y_train)
+
+    save_model(gs, base / "files" / "models" / "model.pkl.gz")
+
+    # Guardar métricas de train y test usando el mejor estimador
+    best = getattr(gs, "best_estimator_", gs)
+    train_metrics, train_cm = calculate_metrics(best, X_train, y_train, "train")
+    test_metrics, test_cm = calculate_metrics(best, X_test, y_test, "test")
+
+    metrics = [train_metrics, test_metrics, train_cm, test_cm]
+    save_metrics(metrics, base / "files" / "output" / "metrics.json")
+
+if __name__ == "__main__":
+    main()
